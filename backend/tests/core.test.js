@@ -1,0 +1,18 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {calculateQuote,money} from '../src/utils/core.js';
+import {hashPassword,verifyPassword,accessToken,verifyAccess,encrypt,decrypt} from '../src/utils/security.js';
+import {can,need,founder} from '../src/middlewares/auth.js';
+import {dateValue,oid} from '../src/services/access.js';
+import {createApp} from '../src/app.js';
+import {requestBusinessModel} from '../src/services/ai.js';
+import request from 'supertest';
+import {randomBytes} from 'node:crypto';
+process.env.JWT_SECRET=randomBytes(48).toString('hex');process.env.DATA_ENCRYPTION_KEY=randomBytes(32).toString('hex');
+test('integer paise, discount and tax round correctly',()=>{assert.deepEqual(calculateQuote([{name:'Software',qty:1,unit:5000000}],1000000,1800),{subtotal:5000000,total:4720000});assert.throws(()=>calculateQuote([{name:'a',qty:1.5,unit:100}]));assert.throws(()=>calculateQuote([{name:'a',qty:1,unit:100}],101));assert.equal(money(0.1),false);});
+test('Argon2id password hash and wrong password rejection',async()=>{const h=await hashPassword('correct-password-123');assert.match(h,/argon2id/);assert.equal(await verifyPassword('correct-password-123',h),true);assert.equal(await verifyPassword('incorrect',h),false);});
+test('JWT signature and encryption integrity',()=>{const t=accessToken({_id:'a'},{_id:'b'});assert.equal(verifyAccess(t).sid,'b');const [head,payload,sig]=t.split('.');assert.throws(()=>verifyAccess(head+'.'+payload+'.'+(sig.startsWith('a')?'b':'a')+sig.slice(1)));const c=encrypt('test secret');assert.equal(decrypt(c),'test secret');const [iv,tag,data]=c.split('.');assert.throws(()=>decrypt(iv+'.'+'00'.repeat(16)+'.'+data));});
+test('RBAC denies unrelated resources and founder-only workflows',()=>{const u={permissions:['tasks:read'],is_founder:false};assert.equal(can(u,'tasks:read'),true);assert.throws(()=>need(u,'payments:write'),{status:403});assert.throws(()=>founder(u),{status:403});});
+test('reject invalid dates and IDs',()=>{assert.throws(()=>dateValue('2026-02-31'));assert.throws(()=>oid({$ne:null}));assert.equal(dateValue('2026-12-22'),'2026-12-22');});
+test('HTTP blocks hostile origin and anonymous access',async()=>{const app=createApp();const origin=await request(app).post('/api/auth/login').set('Origin','https://evil.invalid').send({});assert.equal(origin.status,403);const anonymous=await request(app).get('/api/data/leads');assert.equal(anonymous.status,401);assert.equal(anonymous.headers['x-content-type-options'],'nosniff');assert.equal(anonymous.headers['cache-control'],'no-store');});
+test('Groq fallback handles a model-scoped quota, stops at shared quota',async()=>{process.env.GROQ_API_KEY='test';process.env.GROQ_MODEL='test-model-a';process.env.GROQ_FALLBACK_MODELS='test-model-b';let calls=0;const response=await requestBusinessModel([],{fetchImpl:async()=>{calls++;return calls===1?new Response(JSON.stringify({error:{message:'rate limit for test-model-a'}}),{status:429}):new Response(JSON.stringify({choices:[{message:{content:'Next move'}}]}),{status:200});}});assert.equal(response,'Next move');assert.equal(calls,2);});

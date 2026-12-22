@@ -1,0 +1,53 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import mongoose from 'mongoose';
+import request from 'supertest';
+import {randomBytes,randomUUID} from 'node:crypto';
+import {createApp} from '../src/app.js';
+import {connectDb,assertReplica} from '../src/config/database.js';
+import {allModels,Organization,Role,User,models,Invoice} from '../src/models/index.js';
+import {rolesPreset} from '../src/config/modules.js';
+import {hashPassword} from '../src/utils/security.js';
+test('replica-set API: login, CSRF, scoped RBAC, quotation conversion, payments, archive', {timeout:120000},async()=>{
+ if(!process.env.TEST_MONGODB_URI)throw Error('Set TEST_MONGODB_URI to a disposable replica database. Never use production.');
+ const testUrl=new URL(process.env.TEST_MONGODB_URI);if(!/^\/cos_test_[a-z0-9_]+$/.test(testUrl.pathname))throw Error('Test database must be named cos_test_*');
+ process.env.MONGODB_URI=process.env.TEST_MONGODB_URI;process.env.JWT_SECRET=randomBytes(48).toString('hex');process.env.DATA_ENCRYPTION_KEY=randomBytes(32).toString('hex');process.env.NODE_ENV='test';
+ await connectDb();await assertReplica();
+ try{
+ for(const model of allModels)await model.createIndexes();
+ const org=await Organization.create({name:'Integration test'}),other=await Organization.create({name:'Other org'});
+ const fr=await Role.create({name:'Founder',org_id:org._id,...rolesPreset.Founder}),sr=await Role.create({name:'Sales',org_id:org._id,...rolesPreset.Sales});
+ const password='test-founders-password-1',hash=await hashPassword(password);
+ const founder=await User.create({org_id:org._id,role_id:fr._id,name:'Founder',email:randomUUID()+'@example.test',password_hash:hash});
+ const sales=await User.create({org_id:org._id,role_id:sr._id,name:'Sales',email:randomUUID()+'@example.test',password_hash:hash});
+ const app=createApp(),admin=request.agent(app),rep=request.agent(app);
+ async function login(agent,email){const r=await agent.post('/api/auth/login').send({email,password});assert.equal(r.status,200,JSON.stringify(r.body));const cookies=r.headers['set-cookie'];assert.ok(cookies.some(v=>v.startsWith('cos2_access=')&&v.includes('HttpOnly')));return cookies.find(v=>v.startsWith('cos2_csrf=')).split(';')[0].split('=')[1];}
+ const csrf=await login(admin,founder.email),salesCsrf=await login(rep,sales.email);
+ const post=(p,b)=>admin.post('/api'+p).set('x-csrf-token',csrf).send(b);
+ assert.equal((await admin.post('/api/data/leads').send({})).status,403);
+ const lead={name:'Cafe Test',source:'Offline visit',service:'CRM',stage:'New lead',priority:'High',initial_amount:5000000,owner_id:String(founder._id)};
+ const created=await post('/data/leads',lead);assert.equal(created.status,201,JSON.stringify(created.body));const lid=created.body.id;
+ const outsider=await models.leads.create({...lead,name:'Other',name_key:'other',org_id:other._id});
+ assert.equal((await rep.get('/api/data/leads')).body.length,0);
+ assert.equal((await rep.patch('/api/data/leads/'+lid).set('x-csrf-token',salesCsrf).send({stage:'Contacted'})).status,404);
+ assert.equal((await admin.patch('/api/data/leads/'+outsider._id).set('x-csrf-token',csrf).send({stage:'Contacted'})).status,404);
+ const proposal={lead_id:lid,title:'Cafe CRM',items:[{name:'Development',qty:1,unit:5000000}],discount:1000000,tax_bps:0};
+ const q1=await post('/quotations',proposal);assert.equal(q1.status,201,JSON.stringify(q1.body));
+ const q2=await post('/quotations/'+q1.body.id+'/revise',{...proposal,discount:1500000});assert.equal(q2.status,200,JSON.stringify(q2.body));assert.equal(q2.body.total,3500000);assert.equal(q2.body.version,2);
+ assert.equal((await post('/quotations/'+q1.body.id+'/accept',{})).status,409);
+ const accepted=await post('/quotations/'+q2.body.id+'/accept',{});assert.equal(accepted.status,200,JSON.stringify(accepted.body));const pid=accepted.body.project_id;
+ assert.equal((await admin.patch('/api/data/projects/'+pid).set('x-csrf-token',csrf).send({contract_amount:1})).status,409);
+ const inv=await post('/invoices',{project_id:pid,name:'Advance',subtotal:2000000,tax_bps:0,due_date:'2026-12-31'});assert.equal(inv.status,201,JSON.stringify(inv.body));assert.equal((await post('/invoices/'+inv.body.id+'/issue',{})).status,200);
+ const payload={invoice_id:inv.body.id,amount:1000000,method:'UPI',received_on:'2026-12-22',idempotency_key:randomUUID()};
+ const paid=await post('/payments',payload);assert.equal(paid.status,201,JSON.stringify(paid.body));assert.equal((await post('/payments',payload)).body.id,paid.body.id);
+ assert.equal((await post('/payments',{...payload,amount:1500000,idempotency_key:randomUUID()})).status,409);
+ assert.equal((await Invoice.findById(inv.body.id)).paid,1000000);
+ assert.equal((await post('/payments/'+paid.body.id+'/reverse',{reason:'Test correction'})).status,200);assert.equal((await Invoice.findById(inv.body.id)).paid,0);
+ const svc=await post('/data/services',{name:'Consulting',status:'Active'});assert.equal(svc.status,201);
+ assert.equal((await admin.delete('/api/data/services/'+svc.body.id).set('x-csrf-token',csrf)).status,200);
+ assert.equal((await admin.get('/api/data/services')).body.length,0);
+ assert.equal((await post('/data/services/'+svc.body.id+'/restore',{})).status,200);
+ assert.equal((await admin.get('/api/data/services')).body.length,1);
+ const dash=await admin.get('/api/dashboard');assert.equal(dash.status,200,JSON.stringify(dash.body));assert.equal(dash.body.finance.billed,2000000);
+ }finally{await mongoose.connection.dropDatabase();await mongoose.disconnect();}
+});

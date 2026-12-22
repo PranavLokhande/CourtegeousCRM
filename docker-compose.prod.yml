@@ -1,0 +1,33 @@
+# External authenticated MongoDB replica set (Atlas or private self-hosted).
+services:
+  app:
+    build: .
+    env_file: .env
+    environment:
+      NODE_ENV: production
+      BIND_HOST: 0.0.0.0
+      PORT: 4001
+      TRUST_PROXY: 1
+      REDIS_URL: redis://redis:6379
+      UPLOAD_DIR: /app/backend/uploads
+    ports: ["127.0.0.1:4001:4001"]
+    volumes: [documents:/app/backend/uploads]
+    restart: unless-stopped
+    depends_on: [redis]
+  worker:
+    build: .
+    command: ["npm","run","worker"]
+    env_file: .env
+    environment:
+      NODE_ENV: production
+      REDIS_URL: redis://redis:6379
+    restart: unless-stopped
+    depends_on: [redis]
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server","--appendonly","yes"]
+    volumes: [redis_data:/data]
+    restart: unless-stopped
+volumes:
+  documents:
+  redis_data:
